@@ -223,6 +223,25 @@ func windowActions3(a Action, inAbbrContext bool) string {
 	if a.ValueID == 14 {
 		return fmt.Sprintf(`km.Map("%[1]s", BindWindow()%s)`, a.Hotkey, Cfg.GetHotkeyContext(a))
 	}
+	// 拖拽移动窗口 / 拖拽缩放窗口, 需要 down/up 成对注册:
+	// down 进入拖拽并记录基准, up 结束拖拽 (松开即停)
+	if a.ValueID == 17 || a.ValueID == 18 {
+		// 缩写命令框不支持 down/up 成对注册, 直接返回空串 (UI 已 hideInAbbr)
+		if inAbbrContext {
+			return ""
+		}
+		start, stop := `StartDragMoveWindow()`, `StopDragWindow()`
+		if a.ValueID == 18 {
+			start = `StartDragResizeWindow("axis")`
+		}
+		// D2c: down 保留窗口过滤 ctx; up 永远不带窗口条件(下面 %[3]s 只放在 down 上)。
+		// 拖拽过程中前台窗口可能变化(被拖的未激活窗口被激活/输入法候选窗/拖到别的窗口),
+		// 带窗口条件的 up 会因此不匹配, StopDragWindow() 不触发 → 只能等 30s 硬超时。
+		// up 无条件注册是安全的: StopDragWindowForKey() 自己按会话触发键做归属判定,
+		// 没有会话时是 no-op。
+		ctx := Cfg.GetHotkeyContext(a)
+		return fmt.Sprintf(`km.Map("%[1]s", _ => %[2]s%[3]s), km.Map("%[1]s up", _ => %[4]s)`, a.Hotkey, start, ctx, stop)
+	}
 	callMap := map[int]string{
 		1:  `SmartCloseWindow()`,
 		2:  `GoToLastWindow()`,
