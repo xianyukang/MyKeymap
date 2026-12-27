@@ -1,4 +1,6 @@
 ﻿#Requires AutoHotkey v2.0
+; Bug2: 限制 A_Clipboard 读写等待剪贴板打开的阻塞上限(默认 1000ms), 避免剪贴板被挂起进程占用时拖住热键线程
+#ClipboardTimeout 500
 #SingleInstance Force
 #UseHook true
 

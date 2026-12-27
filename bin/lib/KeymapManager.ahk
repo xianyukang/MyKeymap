@@ -215,25 +215,69 @@ class Keymap {
       this.conditionType := conditionType
       this.enabled := false
     }
-
     Enable() {
       if this.enabled {
-        MsgBox "bug"
+        ; B-5: 生产路径禁止模态 MsgBox. 弹窗会挂住当前热键线程(single thread),
+        ; 触发键的 up 因此得不到处理, 表现为"前置触发键长时间滞留". 改为非阻塞日志.
+        OutputDebug("[MyKeymap] unexpected state: _Hotkey.Enable 时 enabled 已为 true, hk=" this.rawName)
       }
+      ; R3: 「设上下文 -> 注册 -> 复位上下文」必须是原子的。
+      ; 复位走 finally: 只要 Hotkey() 抛错就一定会执行, 否则 #HotIf 会留在当前线程,
+      ; 后续注册的热键被挂到错误条件上 => "某些键在某些窗口莫名失效"(用户描述成漏键)。
+      ;
+      ; 关于 enabled: AHK 的 Hotkey() 对非法键名抛的 ValueError 是"延迟抛"
+      ; (实测: 抛错语句**之后**的语句仍然执行, 之后才把异常抛出)。
+      ; 所以 `this.enabled := true` 会先跑掉, 单靠语句顺序分不清成败, 必须显式 catch
+      ; 把状态回滚 —— 否则会留下"状态说自己在生效、实际没有任何热键"的鬼键,
+      ; 之后 Disable 判定错乱。这里也不再把异常冒泡出去: 上层 Keymap.Enable() 负责
+      ; 逐键隔离, 单个坏键不该让整个脚本起不来。
       this.hotifContext(this.winTitle, this.conditionType, true)
-      Hotkey(this.rawName, this.handler, "On" this.options)
-      this.enabled := true
-      this.hotifContext(this.winTitle, this.conditionType, false)
+      try {
+        Hotkey(this.rawName, this.handler, "On" this.options)
+        this.enabled := true
+        ; 若该 up 热键曾在拖拽会话期间被延迟关闭(挂起列表), 现在重新启用成功, 取消挂起:
+        ; 否则会话结束时会把正在使用的热键又关掉。
+        DragCancelPendingUpHotkeyOff(this)
+      } catch as e {
+        this.enabled := false
+        OutputDebug("[MyKeymap] _Hotkey.Enable 注册失败, 跳过: hk=" this.rawName
+          . " err=" Type(e) ": " e.Message)
+      } finally {
+        this.hotifContext(this.winTitle, this.conditionType, false)
+      }
     }
 
     Disable() {
-      if !this.enabled {
-        MsgBox "bug"
+      ; 拖拽 up 保护(D2-P0/D2a/D2d): 拖拽会话进行中绝不能关掉能结束该会话的 up 热键。
+      ; 典型路径: 子 keymap 结束时 Keymap.Disable() 逐个 Hotkey(...,"Off") 掉同一 keymap 的
+      ; `XButton1 up`; 或 Keymap.Enable() 为祖先同名热键做 Disable/Restore 时顺手关掉它。
+      ; 一旦关掉, 物理 up 事件无人接收, 会话只能等 30s 硬超时(其它窗口全点不了)。
+      ; 这里不关它、也不改 enabled(与实际 Hotkey On 状态保持一致, 防状态错乱),
+      ; 而是挂到 DragPendingUpHotkeys, 由 StopDragWindowForKey 在会话结束后补关。
+      if this.enabled && DragSessionOwnsUpHotkey(this.name) {
+        OutputDebug("[MyKeymap] 拖拽会话进行中, 延迟关闭 up 热键: hk=" this.rawName)
+        DragDeferUpHotkeyOff(this)
+        return
       }
+      if !this.enabled {
+        ; B-5: 同上. 该分支在 Keymap.Disable() 遍历全部热键时很容易命中,
+        ; 原来每次都会弹窗, 是"滞留"最频繁的来源.
+        OutputDebug("[MyKeymap] unexpected state: _Hotkey.Disable 时 enabled 已为 false, hk=" this.rawName)
+      }
+      ; R3: 同上, 复位进 finally。并且允许"从未注册成功"的键走到这里:
+      ; 那种键在 AHK 侧不存在, Hotkey(...,"Off") 会抛 TargetError(Nonexistent hotkey),
+      ; 而 Keymap.Disable() 是在 Activate 的 finally 里被调用的 —— 这里抛错就会跳过
+      ; 收尾(Pop/恢复上级热键), 栈从此残留。吞掉并记录即可: 目标状态(未注册)本就成立。
       this.hotifContext(this.winTitle, this.conditionType, true)
-      Hotkey(this.rawName, "Off")
-      this.enabled := false
-      this.hotifContext(this.winTitle, this.conditionType, false)
+      try {
+        Hotkey(this.rawName, "Off")
+      } catch as e {
+        OutputDebug("[MyKeymap] _Hotkey.Disable 跳过未注册键: hk=" this.rawName
+          . " err=" Type(e) ": " e.Message)
+      } finally {
+        this.enabled := false
+        this.hotifContext(this.winTitle, this.conditionType, false)
+      }
     }
 
     hotifContext(winTitle, conditionType, begin) {
@@ -313,7 +357,10 @@ class Keymap {
     MouseGetPos(&x1, &y1)
     while !KeyWait(this.WaitKey, "T0.01") {
       MouseGetPos(&x2, &y2)
-      if Abs(x2 - x1) > 10 || Abs(y2 - y1) > 10 {
+      ; D2a: 拖拽会话活跃时不要因为移动 >10px 就 break —— 原来一移动就退出 keymap,
+      ; 经 finally 调 keymap.Disable() 会关掉同 keymap 的拖拽 up 热键, 拖拽必然卡到 30s。
+      ; 拖拽期间继续等 WaitKey 松开(或 20s 总超时)即可。
+      if !DragSessionActive() && (Abs(x2 - x1) > 10 || Abs(y2 - y1) > 10) {
         mouseMoved := true
         break
       }
@@ -323,7 +370,9 @@ class Keymap {
       }
     }
 
-    if (thisHotkey = A_ThisHotkey && (A_TickCount - startTick < 450)) {
+    ; 拖拽会话活跃时跳过末尾 450ms 内的 singlePress / 补发 WaitKey Down/Up:
+    ; 补发的 Down/Up 会与拖拽自己的 up 热键抢先并制造 down/up 不对称(捕获滞留风险)。
+    if (thisHotkey = A_ThisHotkey && (A_TickCount - startTick < 450) && !DragSessionActive()) {
       if !mouseMoved {
         this.SinglePressAction.Run()
       } else {

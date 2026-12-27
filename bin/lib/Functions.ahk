@@ -26,6 +26,8 @@ TrayMenuHandler(ItemName, ItemPos, MyMenu) {
  */
 MyKeymapExit(ExitReason?, ExitCode?) {
   ProcessClose("MyKeymap-CommandInput.exe")
+  ; Bug2: 退出/重载前结束仍在途的异步 Shell helper 并删除临时请求文件
+  try AsyncShellCleanupAll()
   ExitApp
 }
 
@@ -145,18 +147,201 @@ CompleteProgramPath(target) {
   return target
 }
 
+; ============================================================================
+; 异步 Shell 基础设施 (Bug2)
+; 背景: explorer / 注册表重定向的自定义资源管理器无响应时, SHOpenFolderAndSelectItems
+; 与 Shell.Application.ShellExecute 这类同步 Shell 调用会无限期阻塞 AHK 单线程的
+; 热键线程。AHK 无法中断阻塞中的 DllCall/COM 调用, 所以真正的 Shell 调用必须放到
+; 独立 helper 进程 (bin\AsyncShell.ahk): 主线程只写请求文件 + 非阻塞 Run helper,
+; 再由 watchdog 定时检查: helper 正常退出就清理临时文件, 超过 8s 就结束 helper。
+; ============================================================================
+
+; 在途 helper 任务表: pid -> {pid, exeName, file, start}
+AsyncShellJobs() {
+  static jobs := Map()
+  return jobs
+}
+
+; helper 解释器: 优先仓库自带的 bin\AutoHotkey64.exe (与 A_LineFile 同目录树上溯),
+; 找不到时退回当前脚本解释器 A_AhkPath
+AsyncShellInterpreter() {
+  SplitPath(A_LineFile, , &libDir)
+  candidate := libDir "\..\AutoHotkey64.exe"
+  if FileExist(candidate)
+    return candidate
+  return A_AhkPath
+}
+
+; helper 脚本 bin\AsyncShell.ahk (相对 bin\lib\Functions.ahk 的 ..\)
+AsyncShellHelperPath() {
+  SplitPath(A_LineFile, , &libDir)
+  return libDir "\..\AsyncShell.ahk"
+}
+
+; 把任意字符串编码成 UTF-8 字节的十六进制串, 用作请求文件字段值。
+; 这样中文/空格/引号/换行/制表符都不会破坏请求文件格式和命令行引号规则。
+HexEncode(str) {
+  bytes := StrPut(str, "UTF-8")  ; 含结尾 null 字节
+  buf := Buffer(bytes)
+  StrPut(str, buf, "UTF-8")
+  out := ""
+  loop bytes - 1 {
+    out .= Format("{:02X}", NumGet(buf, A_Index - 1, "UChar"))
+  }
+  return out
+}
+
+; 提交异步 Shell 请求并立即返回 pid。fields 为 Map(字段名 -> 字符串)。
+; 写唯一临时请求文件 -> 非阻塞 Run helper -> 注册 watchdog; 全程不等待 Shell。
+AsyncShellSubmit(mode, fields) {
+  static seq := 0
+  tmpDir := A_Temp "\MyKeymap_AsyncShell"
+  if !DirExist(tmpDir)
+    DirCreate(tmpDir)
+
+  ; 唯一文件名: tick + 主进程 pid + 自增序号, 多次触发互不影响
+  loop {
+    seq += 1
+    reqFile := tmpDir "\" A_TickCount "_" DllCall("GetCurrentProcessId", "UInt") "_" seq ".req"
+    if !FileExist(reqFile)
+      break
+  }
+
+  content := "mode=" HexEncode(mode) "`n"
+  for key, val in fields
+    content .= key "=" HexEncode(String(val)) "`n"
+  f := FileOpen(reqFile, "w", "UTF-8-RAW")
+  try {
+    f.Write(content)
+  } finally {
+    f.Close()
+  }
+
+  exe := AsyncShellInterpreter()
+  helper := AsyncShellHelperPath()
+  ; Run 只创建进程不等待, 隐藏 helper 窗口; 路径全部加引号以支持空格
+  try {
+    Run('"' exe '" /script "' helper '" "' reqFile '"', , "Hide", &pid)
+  } catch Error as e {
+    ; 启动失败别留下临时文件
+    try FileDelete(reqFile)
+    throw e
+  }
+
+  SplitPath(exe, &exeName)
+  jobs := AsyncShellJobs()
+  jobs[pid] := { pid: pid, exeName: exeName, file: reqFile, start: A_TickCount }
+  SetTimer(AsyncShellWatchdog, 500)
+  return pid
+}
+
+; watchdog: 非阻塞轮询在途 helper。进程退出 -> 删请求文件; 超过 8s 仍存活 -> 结束进程并删文件
+AsyncShellWatchdog() {
+  static TIMEOUT_MS := 8000
+  jobs := AsyncShellJobs()
+  if !jobs.Count {
+    SetTimer(AsyncShellWatchdog, 0)
+    return
+  }
+  now := A_TickCount
+  done := []
+  for pid, job in jobs {
+    ; PID 可能已被系统复用: 名字不一致就当作原 helper 已退出, 不误杀其它进程
+    alive := false
+    try alive := (ProcessGetName(pid) == job.exeName)
+    if (alive && (now - job.start < TIMEOUT_MS))
+      continue
+    if (alive) {
+      ; 超时: helper 卡在无响应的 Shell 调用里, 结束它防止僵尸进程堆积
+      try ProcessClose(pid)
+    }
+    try FileDelete(job.file)
+    done.Push(pid)
+  }
+  for pid in done
+    jobs.Delete(pid)
+  if !jobs.Count
+    SetTimer(AsyncShellWatchdog, 0)
+}
+
+; 退出/重载时结束所有在途 helper 并清理临时文件
+AsyncShellCleanupAll() {
+  jobs := AsyncShellJobs()
+  for pid, job in jobs {
+    alive := false
+    try alive := (ProcessGetName(pid) == job.exeName)
+    if (alive)
+      try ProcessClose(pid)
+    try FileDelete(job.file)
+  }
+  jobs.Clear()
+  SetTimer(AsyncShellWatchdog, 0)
+  try DirDelete(A_Temp "\MyKeymap_AsyncShell")
+}
+
 /**
- * 通过命令行去启动程序，防止会导致以管理员启动软件的问题
- * @param target 程序路径 
+ * 通过 Shell 启动程序/打开链接/文档, 但不阻塞热键线程。
+ * 
+ * 原实现是同步 Shell.Application.ShellExecute: 它能避免以管理员身份启动普通
+ * 程序, 但 explorer 无响应时会把热键线程一起卡死(无超时)。现在:
+ *   1) 非管理员进程里的普通程序/目录/快捷方式(默认 open, show 为 0 或 1)
+ *      直接用 Run 异步启动, 不走 Shell COM, 保留参数/工作目录;
+ *   2) 其余情况(管理员进程/URL/shell:/ms-setting:/文档/快捷方式带参数/自定义
+ *      verb 或 show)交给 helper 进程异步执行 Shell.Application.ShellExecute,
+ *      保留原有的桌面用户启动语义, 主线程立即返回, 8s watchdog 兜底。
+ * @param target 程序路径
  * @param arguments 参数
  * @param directory 工作目录
  * @param operation 选项 (runas/open/edit/print
  * @param show 是否显示
  */
 ShellRun(target, arguments?, directory?, operation?, show?) {
-  static VT_UI4 := 0x13, SWC_DESKTOP := ComValue(VT_UI4, 0x8)
-  ComObject("Shell.Application").Windows.Item(SWC_DESKTOP).Document.Application
-  .ShellExecute(target, arguments?, directory?, operation?, show?)
+  args := IsSet(arguments) ? arguments : ""
+  dir := IsSet(directory) ? directory : ""
+  op := IsSet(operation) ? operation : ""
+  showGiven := IsSet(show) && show != ""
+  showVal := 1
+  if showGiven {
+    try showVal := Integer(show)
+  }
+
+  ; 以管理员身份运行时直接 Run 会把普通程序也提权启动, 与原来经桌面 Shell
+  ; 启动(保持普通权限)的语义不同, 因此这种情况不走直接 Run。
+  if (!A_IsAdmin && (op == "" || StrLower(op) == "open")
+    && (!showGiven || showVal == 0 || showVal == 1)) {
+    attr := FileExist(target)
+    if (attr != "") {
+      SplitPath(target, , , &ext)
+      ext := StrLower(ext)
+      runOptions := (showVal == 0) ? "Hide" : ""
+      direct := false
+      if InStr(attr, "D") {
+        direct := true                       ; 目录: Run 直接打开
+      } else if (ext == "exe" || ext == "com") {
+        direct := true                       ; 普通程序: 直接 CreateProcess
+      } else if (ext == "lnk" && args == "") {
+        direct := true                       ; 无参数的快捷方式: Run 直接启动
+      }
+      if direct {
+        try {
+          if (ext == "exe" || ext == "com")
+            Run('"' target '"' (args != "" ? " " args : ""), dir, runOptions)
+          else
+            Run(target, dir, runOptions)
+          return
+        }
+        ; Run 失败则落到 helper 兜底(由 Shell 给出最终结果)
+      }
+    }
+  }
+
+  ; 其余全部交给独立 helper 进程异步执行 Shell.Application.ShellExecute
+  AsyncShellSubmit("shell", Map(
+    "target", target,
+    "arguments", args,
+    "directory", dir,
+    "operation", op,
+    "show", showGiven ? String(showVal) : ""))
 }
 
 ActivateDesktop() {
@@ -369,19 +554,53 @@ ReplaceSelectedText(&target, &args) {
  * 获取选中的文字
  * @returns {void|string} 
  */
-GetSelectedText() {
-  temp := A_Clipboard
-  ; 清空剪贴板
-  A_Clipboard := ""
+; 前台窗口是否已挂起(无响应)。IsHungAppWindow 只查询窗口状态, 不会阻塞。
+IsForegroundHung() {
+  hwnd := DllCall("GetForegroundWindow", "Ptr")
+  if !hwnd
+    return false
+  return DllCall("IsHungAppWindow", "Ptr", hwnd, "Int") != 0
+}
 
-  Send("^c")
-  if not (ClipWait(0.4)) {
+GetSelectedText() {
+  ; Bug2: 前台进程(如 explorer)挂起时, ^c 永远不会写入剪贴板, ClipWait 只会白等。
+  ; 先用无阻塞的 IsHungAppWindow 预检, 挂起时直接提示返回, 不动剪贴板。
+  if IsForegroundHung() {
     Tip(Translation().no_items_selected, -700)
     return
   }
-  text := A_Clipboard
 
-  A_Clipboard := temp
+  ; 旧实现清空剪贴板后 ClipWait 失败直接 return, 会把用户原剪贴板弄丢;
+  ; 现在先保存原剪贴板(A_Clipboard 受 #ClipboardTimeout 500 限制, 被占用超时
+  ; 会抛错, 这里 catch 后直接放弃本次操作, 不动剪贴板), 任何路径都在 finally 恢复。
+  temp := ""
+  try {
+    temp := A_Clipboard
+  } catch {
+    Tip(Translation().no_items_selected, -700)
+    return
+  }
+
+  text := ""
+  got := false
+  try {
+    A_Clipboard := ""
+    Send("^c")
+    ; 有界等待从 0.4s 缩短为 0.25s: 前台已通过 hung 预检, 正常 Ctrl+C 远快于此
+    got := ClipWait(0.25)
+    if got
+      text := A_Clipboard
+  } catch {
+    got := false
+  } finally {
+    ; 成功/超时/异常都恢复原剪贴板
+    try A_Clipboard := temp
+  }
+
+  if !got {
+    Tip(Translation().no_items_selected, -700)
+    return
+  }
   return RTrim(text, "`r`n")
 }
 
@@ -587,7 +806,13 @@ GetWindowPositionOffset(hwnd) {
  * @param text 文本
  */
 PasteToPrograms(text) {
-  A_Clipboard := text
+  ; 剪贴板被其它进程占用超过 #ClipboardTimeout 时会抛错, 捕获后不抛到热键线程
+  try {
+    A_Clipboard := text
+  } catch {
+    Tip(Translation().copy_failed)
+    return
+  }
   Send("{LShift down}{Insert down}{Insert up}{LShift up}")
 }
 
@@ -608,10 +833,18 @@ NotActiveWin() {
 ; }
 
 ShowFileInFoler(filepath) {
-  ; Run Format('explorer.exe /select,"{1}"', filepath)
-  DllCall("shell32\SHParseDisplayName", "Str", filepath, "Ptr", 0, "Ptr*", &pidl := 0, "UInt", 0, "Ptr", 0, "HRESULT")
-  DllCall("shell32\SHOpenFolderAndSelectItems", "Ptr", pidl, "UInt", 0, "Ptr", 0, "UInt", 0, "HRESULT")
-  DllCall("ole32\CoTaskMemFree", "Ptr", pidl)
+  ; Bug2: 不在热键线程里同步调用 SHParseDisplayName / SHOpenFolderAndSelectItems。
+  ; explorer 或注册表重定向的自定义资源管理器无响应时, 这两个同步 Shell API
+  ; 会把 AHK 单线程热键线程无限期挂住且无法中断。改为写请求文件 + 非阻塞
+  ; 启动 helper 进程 bin\AsyncShell.ahk (helper 内去做 CoInitializeEx/try/finally
+  ; 释放 pidl/检查 HRESULT), 主线程立即返回; watchdog(8s) 超时结束 helper。
+  if (filepath == "")
+    return
+  try {
+    AsyncShellSubmit("showfile", Map("path", filepath))
+  } catch Error as e {
+    Tip("打开文件所在位置失败: " e.Message)
+  }
 }
 
 Join(sep, params*) {
