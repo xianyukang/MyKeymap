@@ -4,6 +4,7 @@
 
 #include lib/translation.ahk
 #Include lib/Functions.ahk
+#Include lib/ProcessTree.ahk
 #Include lib/Actions.ahk
 #Include lib/KeymapManager.ahk
 #Include lib/InputTipWindow.ahk

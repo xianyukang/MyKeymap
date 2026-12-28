@@ -272,14 +272,22 @@ CloseWindowProcesses() {
     return
   }
 
-  name := WinGetProcessName("A")
+  name := GetActiveProcess("name")
   ; 如果删了explorer会导致桌面白屏
   if (name == "explorer.exe") {
     CloseSameClassWindows()
     return
   }
 
-  Run('taskkill /f /im "' name '"', , "Hide")
+  pid := GetActiveProcess("id")
+  if pid {
+    res := ProcessTreeKillApp(pid)
+    if (!res.ok || res.failed > 0) {
+      ; 不弹窗、不阻塞；需要排查时可用 DebugView 等工具查看 OutputDebug 输出
+      OutputDebug("CloseWindowProcesses: " res.reason " pid=" pid " root=" res.root " killed=" res.killed " failed=" res.failed)
+    }
+    return res
+  }
 }
 
 /**
